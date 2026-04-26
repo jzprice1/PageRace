@@ -5,50 +5,55 @@ import { supabase } from '../lib/supabase'
 const READING_LEVELS = ['Beginner','Elementary','Middle Grade','Young Adult','Adult','Advanced','Scholar']
 
 // ── Book search via Google Books API ─────────────────────────────────────────
+const GENRES = ['Fiction','Non-Fiction','Mystery','Sci-Fi','Fantasy','Biography','History','Romance','Thriller','Self-Help','Science','Poetry','Graphic Novel','Classic']
+
+function parseBooks(data) {
+  if (!data.items || !data.items.length) return []
+  return data.items.map(item => {
+    const info = item.volumeInfo
+    const pages = info.pageCount || 250
+    const isNonFiction = info.categories?.some(c =>
+      ['biography','history','science','self-help','non-fiction'].some(k => c.toLowerCase().includes(k))
+    )
+    const words = pages * (isNonFiction ? 200 : 250)
+    const rawGenre = info.categories?.[0] || ''
+    const genre = GENRES.find(g => rawGenre.toLowerCase().includes(g.toLowerCase())) || 'Fiction'
+    return {
+      id: item.id,
+      title: info.title || 'Unknown Title',
+      author: (info.authors || ['Unknown']).join(', '),
+      pages, words, genre,
+      description: info.description?.slice(0, 300) || 'No description available.',
+      publishedDate: info.publishedDate?.slice(0, 4) || '',
+      cover: info.imageLinks?.thumbnail?.replace('http://', 'https://') || null,
+    }
+  })
+}
+
 async function searchBooks(query, setSearchSource) {
   if (!query.trim()) return { results: [], source: 'none' }
   setSearchSource('fetching')
-  try {
-    const res = await fetch(
-      `https://www.googleapis.com/books/v1/volumes?q=${encodeURIComponent(query)}&maxResults=8&langRestrict=en&printType=books`
-    )
-    if (!res.ok) throw new Error('Request failed')
-    const data = await res.json()
-    if (!data.items || data.items.length === 0) return { results: [], source: 'none' }
 
-    const GENRES = ['Fiction','Non-Fiction','Mystery','Sci-Fi','Fantasy','Biography','History','Romance','Thriller','Self-Help','Science','Poetry','Graphic Novel','Classic']
+  const isAuthorSearch = query.toLowerCase().startsWith('author:')
+  const cleanQuery = isAuthorSearch ? query.slice(7).trim() : query
+  const apiQuery = isAuthorSearch ? 'inauthor:' + cleanQuery : cleanQuery
+  const url = 'https://www.googleapis.com/books/v1/volumes?q='
+    + encodeURIComponent(apiQuery)
+    + '&maxResults=8&langRestrict=en&printType=books'
 
-    const results = data.items.map(item => {
-      const info = item.volumeInfo
-      const pages = info.pageCount || 250
-      const isNonFiction = info.categories?.some(c =>
-        c.toLowerCase().includes('biography') ||
-        c.toLowerCase().includes('history') ||
-        c.toLowerCase().includes('science') ||
-        c.toLowerCase().includes('self-help') ||
-        c.toLowerCase().includes('non-fiction')
-      )
-      const words = pages * (isNonFiction ? 200 : 250)
-      const rawGenre = info.categories?.[0] || ''
-      const genre = GENRES.find(g => rawGenre.toLowerCase().includes(g.toLowerCase())) || 'Fiction'
-
-      return {
-        id: item.id,
-        title: info.title || 'Unknown Title',
-        author: (info.authors || ['Unknown']).join(', '),
-        pages,
-        words,
-        genre,
-        description: info.description?.slice(0, 300) || 'No description available.',
-        publishedDate: info.publishedDate?.slice(0, 4) || '',
-        cover: info.imageLinks?.thumbnail?.replace('http://', 'https://') || null,
-      }
-    })
-
-    return { results, source: 'google' }
-  } catch (e) {
-    return { results: [], source: 'error' }
+  for (let attempt = 1; attempt <= 30; attempt++) {
+    try {
+      const res = await fetch(url)
+      if (!res.ok) throw new Error('HTTP ' + res.status)
+      const data = await res.json()
+      const results = parseBooks(data)
+      if (results.length > 0) return { results, source: 'google' }
+      if (attempt < 30) await new Promise(r => setTimeout(r, 800))
+    } catch (e) {
+      if (attempt < 30) await new Promise(r => setTimeout(r, 800))
+    }
   }
+  return { results: [], source: 'none' }
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -100,6 +105,7 @@ function LogBook({ profile, onBookAdded, showToast, existingTitles }) {
   const [results, setResults] = useState([])
   const [searchSource, setSearchSource] = useState('idle')
   const [adding, setAdding] = useState(null)
+  const [dateRead, setDateRead] = useState('')
   const [saving, setSaving] = useState(false)
 
   const go = async () => {
@@ -127,10 +133,12 @@ function LogBook({ profile, onBookAdded, showToast, existingTitles }) {
       pages: book.pages,
       published_date: book.publishedDate,
       description: book.description,
+      date_read: dateRead || null,
     })
     setSaving(false)
     if (error) { showToast('❌ Error saving book'); return }
     setAdding(null)
+    setDateRead('')
     showToast('✅ "' + book.title + '" added!')
     onBookAdded()
   }
@@ -192,9 +200,12 @@ function LogBook({ profile, onBookAdded, showToast, existingTitles }) {
               {existingTitles.has(book.title.toLowerCase()) ? (
                 <span style={{ color:'#555', fontSize:12, fontWeight:700 }}>✓ Added</span>
               ) : adding?.id === book.id ? (
-                <div style={{ display:'flex', flexDirection:'column', gap:8, width:130 }}>
-                  <Btn onClick={() => add(book)} disabled={saving}>{saving ? 'Saving…' : '✓ Add Book'}</Btn>
-                  <Btn variant='ghost' onClick={() => setAdding(null)}>Cancel</Btn>
+                <div style={{ display:'flex', flexDirection:'column', gap:8, width:160 }}>
+                  <label style={{ color:'#888', fontSize:11 }}>Date read (optional)</label>
+                  <input type='date' style={{ ...IS, fontSize:12, padding:'8px 10px' }}
+                    value={dateRead} onChange={e => setDateRead(e.target.value)} />
+                  <Btn onClick={() => add(book)} disabled={saving}>{saving ? 'Saving…' : '✓ Confirm'}</Btn>
+                  <Btn variant='ghost' onClick={() => { setAdding(null); setDateRead('') }}>Cancel</Btn>
                 </div>
               ) : (
                 <Btn variant='outline' onClick={() => setAdding(book)}>+ Add</Btn>
@@ -207,12 +218,120 @@ function LogBook({ profile, onBookAdded, showToast, existingTitles }) {
   )
 }
 
+// ── BookRow — book entry with editable date ──────────────────────────────────
+function BookRow({ book, onRemove, onDateChange }) {
+  const [editing, setEditing] = useState(false)
+  const [dateVal, setDateVal] = useState(book.date_read ? book.date_read.slice(0, 10) : '')
+
+  useEffect(() => {
+    setDateVal(book.date_read ? book.date_read.slice(0, 10) : '')
+  }, [book.date_read])
+
+  const save = async () => {
+    await onDateChange(book.id, dateVal)
+    setEditing(false)
+  }
+
+  return (
+    <div style={{ display:'flex', gap:14, alignItems:'center', padding:'12px 0', borderBottom:'1px solid rgba(255,255,255,0.05)' }}>
+      <div style={{ width:36, height:50, borderRadius:6, background:'linear-gradient(135deg,#2d1b69,#11998e)', flexShrink:0, display:'flex', alignItems:'center', justifyContent:'center', fontSize:18 }}>📖</div>
+      <div style={{ flex:1, minWidth:0 }}>
+        <div style={{ fontWeight:700, fontSize:14, whiteSpace:'nowrap', overflow:'hidden', textOverflow:'ellipsis' }}>{book.title}</div>
+        <div style={{ color:'#666', fontSize:12, marginBottom:4 }}>{book.author}</div>
+        {editing ? (
+          <div style={{ display:'flex', gap:8, alignItems:'center', flexWrap:'wrap' }}>
+            <input type='date' value={dateVal} onChange={e => setDateVal(e.target.value)}
+              style={{ background:'rgba(255,255,255,0.06)', border:'1px solid rgba(255,255,255,0.12)', borderRadius:6, padding:'4px 8px', color:'#fff', fontSize:12, fontFamily:'inherit', outline:'none' }} />
+            <button onClick={save} style={{ background:'linear-gradient(135deg,#7c3aed,#4f46e5)', border:'none', color:'#fff', borderRadius:6, padding:'4px 10px', cursor:'pointer', fontSize:12, fontFamily:'inherit' }}>Save</button>
+            <button onClick={() => setEditing(false)} style={{ background:'rgba(255,255,255,0.06)', border:'none', color:'#888', borderRadius:6, padding:'4px 10px', cursor:'pointer', fontSize:12, fontFamily:'inherit' }}>Cancel</button>
+          </div>
+        ) : (
+          <button onClick={() => setEditing(true)} style={{ background:'none', border:'none', color:'#555', cursor:'pointer', fontSize:11, padding:0, fontFamily:'inherit', textAlign:'left' }}>
+            📅 {book.date_read ? new Date(book.date_read).toLocaleDateString() : 'Add date read'}
+          </button>
+        )}
+      </div>
+      <div style={{ display:'flex', flexDirection:'column', alignItems:'flex-end', gap:4, flexShrink:0 }}>
+        <span style={{ background:'rgba(124,58,237,0.2)', color:'#c4b5fd', borderRadius:6, padding:'2px 10px', fontSize:12 }}>{book.genre}</span>
+        <span style={{ color:'#555', fontSize:12 }}>{Math.round(book.words / 1000)}K words</span>
+        <button onClick={() => onRemove(book.id, book.title)} style={{ background:'none', border:'none', color:'#444', cursor:'pointer', fontSize:11, padding:0, fontFamily:'inherit' }}>🗑 Remove</button>
+      </div>
+    </div>
+  )
+}
+
+// ── FriendBooksModal ──────────────────────────────────────────────────────────
+function FriendBooksModal({ friend, onClose }) {
+  const [books, setBooks] = useState([])
+  const [loading, setLoading] = useState(true)
+
+  useEffect(() => {
+    supabase
+      .from('user_books')
+      .select('*')
+      .eq('user_id', friend.id)
+      .order('added_at', { ascending: false })
+      .then(({ data }) => { setBooks(data || []); setLoading(false) })
+  }, [friend.id])
+
+  return (
+    <div
+      onClick={onClose}
+      style={{ position:'fixed', inset:0, background:'rgba(0,0,0,0.7)', backdropFilter:'blur(4px)', zIndex:200, display:'flex', alignItems:'center', justifyContent:'center', padding:24 }}
+    >
+      <div
+        onClick={e => e.stopPropagation()}
+        style={{ background:'#0f0f1a', border:'1px solid rgba(255,255,255,0.1)', borderRadius:20, width:'100%', maxWidth:560, maxHeight:'80vh', display:'flex', flexDirection:'column', overflow:'hidden' }}
+      >
+        <div style={{ padding:'24px 24px 16px', borderBottom:'1px solid rgba(255,255,255,0.07)', display:'flex', alignItems:'center', gap:14 }}>
+          <Avi e={friend.avatar || '📚'} size={44} />
+          <div style={{ flex:1 }}>
+            <div style={{ fontWeight:700, fontSize:17 }}>{friend.display_name}'s Library</div>
+            <div style={{ color:'#555', fontSize:12 }}>@{friend.username} · {books.length} {books.length === 1 ? 'book' : 'books'}</div>
+          </div>
+          <button onClick={onClose} style={{ background:'rgba(255,255,255,0.06)', border:'none', color:'#888', borderRadius:8, width:32, height:32, cursor:'pointer', fontSize:16, display:'flex', alignItems:'center', justifyContent:'center' }}>✕</button>
+        </div>
+        <div style={{ overflowY:'auto', flex:1, padding:'16px 24px' }}>
+          {loading ? (
+            <div style={{ textAlign:'center', padding:'40px 0', color:'#666' }}>
+              <div style={{ fontSize:36, marginBottom:12 }}>📚</div>
+              <div>Loading books…</div>
+            </div>
+          ) : books.length === 0 ? (
+            <div style={{ textAlign:'center', padding:'40px 0', color:'#666' }}>
+              <div style={{ fontSize:36, marginBottom:12 }}>📭</div>
+              <div>{friend.display_name} hasn't logged any books yet.</div>
+            </div>
+          ) : (
+            <div style={{ display:'flex', flexDirection:'column', gap:0 }}>
+              {books.map((book, i) => (
+                <div key={book.id} style={{ display:'flex', gap:14, alignItems:'center', padding:'12px 0', borderBottom: i < books.length - 1 ? '1px solid rgba(255,255,255,0.05)' : 'none' }}>
+                  <div style={{ width:36, height:50, borderRadius:6, background:'linear-gradient(135deg,#2d1b69,#11998e)', flexShrink:0, display:'flex', alignItems:'center', justifyContent:'center', fontSize:18 }}>📖</div>
+                  <div style={{ flex:1, minWidth:0 }}>
+                    <div style={{ fontWeight:700, fontSize:14, whiteSpace:'nowrap', overflow:'hidden', textOverflow:'ellipsis' }}>{book.title}</div>
+                    <div style={{ color:'#666', fontSize:12 }}>{book.author}</div>
+                  </div>
+                  <div style={{ display:'flex', flexDirection:'column', alignItems:'flex-end', gap:4, flexShrink:0 }}>
+                    <Tag purple>{book.genre}</Tag>
+                    <span style={{ color:'#555', fontSize:12 }}>{fmt(book.words)} words</span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  )
+}
+
 // ── Friends ───────────────────────────────────────────────────────────────────
 function Friends({ profile, showToast }) {
   const [q, setQ] = useState('')
   const [friends, setFriends] = useState([])
   const [searchResults, setSearchResults] = useState([])
   const [searching, setSearching] = useState(false)
+  const [viewingBooks, setViewingBooks] = useState(null)
 
   useEffect(() => { loadFriends() }, [])
 
@@ -260,10 +379,11 @@ function Friends({ profile, showToast }) {
               <Card key={u.id}>
                 <div style={{ display:'flex', gap:12, alignItems:'center' }}>
                   <Avi e={u.avatar || '📚'} size={44} />
-                  <div>
+                  <div style={{ flex:1 }}>
                     <div style={{ fontWeight:700 }}>{u.display_name}</div>
                     <div style={{ color:'#555', fontSize:12 }}>@{u.username}</div>
                   </div>
+                  <Btn variant='outline' onClick={() => setViewingBooks(u)} style={{ flexShrink:0, fontSize:12, padding:'6px 12px' }}>View books</Btn>
                 </div>
               </Card>
             ))}
@@ -292,6 +412,8 @@ function Friends({ profile, showToast }) {
           </Card>
         ))}
       </div>
+
+      {viewingBooks && <FriendBooksModal friend={viewingBooks} onClose={() => setViewingBooks(null)} />}
     </div>
   )
 }
@@ -359,6 +481,13 @@ export default function Dashboard({ session }) {
     if (error) { showToast('❌ Error removing book'); return }
     showToast('🗑️ "' + bookTitle + '" removed')
     loadAll()
+  }
+
+  const updateDateRead = async (bookId, date) => {
+    const { error } = await supabase.from('user_books').update({ date_read: date || null }).eq('id', bookId).eq('user_id', session.user.id)
+    if (error) { showToast('❌ Error updating date'); return }
+    showToast('📅 Date updated!')
+    loadBooks()
   }
 
   const signOut = () => supabase.auth.signOut()
@@ -545,20 +674,7 @@ export default function Dashboard({ session }) {
         <h3 style={{ margin:'0 0 20px', fontFamily:"'Playfair Display',serif", fontSize:18 }}>All Books</h3>
         {books.length === 0
           ? <div style={{ textAlign:'center', padding:'20px 0', color:'#555' }}>No books logged yet.</div>
-          : books.map(book => (
-            <div key={book.id} style={{ display:'flex', gap:14, alignItems:'center', padding:'12px 0', borderBottom:'1px solid rgba(255,255,255,0.05)' }}>
-              <div style={{ width:36, height:50, borderRadius:6, background:'linear-gradient(135deg,#2d1b69,#11998e)', flexShrink:0, display:'flex', alignItems:'center', justifyContent:'center', fontSize:18 }}>📖</div>
-              <div style={{ flex:1, minWidth:0 }}>
-                <div style={{ fontWeight:700, fontSize:14, whiteSpace:'nowrap', overflow:'hidden', textOverflow:'ellipsis' }}>{book.title}</div>
-                <div style={{ color:'#666', fontSize:12 }}>{book.author} · {book.published_date}</div>
-              </div>
-              <div style={{ display:'flex', flexDirection:'column', alignItems:'flex-end', gap:4, flexShrink:0 }}>
-                <Tag purple>{book.genre}</Tag>
-                <span style={{ color:'#555', fontSize:12 }}>{fmt(book.words)} words</span>
-                <button onClick={() => removeBook(book.id, book.title)} style={{ background:'none', border:'none', color:'#444', cursor:'pointer', fontSize:11, padding:0, fontFamily:'inherit' }}>🗑 Remove</button>
-              </div>
-            </div>
-          ))
+          : books.map(book => <BookRow key={book.id} book={book} onRemove={removeBook} onDateChange={updateDateRead} />)
         }
       </Card>
 
