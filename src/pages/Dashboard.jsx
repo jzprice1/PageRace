@@ -36,21 +36,39 @@ async function searchBooks(query, setSearchSource) {
 
   const isAuthorSearch = query.toLowerCase().startsWith('author:')
   const cleanQuery = isAuthorSearch ? query.slice(7).trim() : query
+  const cacheKey = (isAuthorSearch ? 'author:' + cleanQuery : cleanQuery).toLowerCase().trim()
+
+  // Check Supabase cache first (6-month TTL)
+  const sixMonthsAgo = new Date(Date.now() - 1000 * 60 * 60 * 24 * 180).toISOString()
+  const { data: cached } = await supabase
+    .from('book_search_cache')
+    .select('results')
+    .eq('query', cacheKey)
+    .gte('cached_at', sixMonthsAgo)
+    .single()
+
+  if (cached) return { results: cached.results, source: 'cache' }
+
   const apiQuery = isAuthorSearch ? 'inauthor:' + cleanQuery : cleanQuery
   const url = 'https://www.googleapis.com/books/v1/volumes?q='
     + encodeURIComponent(apiQuery)
     + '&maxResults=8&langRestrict=en&printType=books'
 
-  for (let attempt = 1; attempt <= 30; attempt++) {
+  for (let attempt = 1; attempt <= 5; attempt++) {
     try {
       const res = await fetch(url)
+      if (res.status === 429) return { results: [], source: 'ratelimit' }
       if (!res.ok) throw new Error('HTTP ' + res.status)
       const data = await res.json()
       const results = parseBooks(data)
-      if (results.length > 0) return { results, source: 'google' }
-      if (attempt < 30) await new Promise(r => setTimeout(r, 800))
+      if (results.length > 0) {
+        // Store in cache (upsert so re-searches refresh the timestamp)
+        await supabase.from('book_search_cache').upsert({ query: cacheKey, results, cached_at: new Date().toISOString() })
+        return { results, source: 'google' }
+      }
+      if (attempt < 5) await new Promise(r => setTimeout(r, 800))
     } catch (e) {
-      if (attempt < 30) await new Promise(r => setTimeout(r, 800))
+      if (attempt < 5) await new Promise(r => setTimeout(r, 800))
     }
   }
   return { results: [], source: 'none' }
@@ -176,6 +194,12 @@ function LogBook({ profile, onBookAdded, showToast, existingTitles }) {
 {searchSource === 'error' && (
   <div style={{ background:'rgba(239,68,68,0.1)', border:'1px solid rgba(239,68,68,0.3)', borderRadius:12, padding:'14px 18px', color:'#fca5a5', fontSize:13 }}>
     ⚠️ Could not reach Google Books. Check your internet connection and try again.
+  </div>
+)}
+
+{searchSource === 'ratelimit' && (
+  <div style={{ background:'rgba(245,158,11,0.1)', border:'1px solid rgba(245,158,11,0.3)', borderRadius:12, padding:'14px 18px', color:'#fcd34d', fontSize:13 }}>
+    ⏳ Google Books is rate-limiting requests right now. Wait 30–60 seconds and try again.
   </div>
 )}
 

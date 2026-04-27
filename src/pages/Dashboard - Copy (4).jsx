@@ -1,0 +1,747 @@
+import { useState, useEffect, useCallback } from 'react'
+import { supabase } from '../lib/supabase'
+
+// ── Constants ─────────────────────────────────────────────────────────────────
+const READING_LEVELS = ['Beginner','Elementary','Middle Grade','Young Adult','Adult','Advanced','Scholar']
+
+// ── Book search via Google Books API ─────────────────────────────────────────
+const GENRES = ['Fiction','Non-Fiction','Mystery','Sci-Fi','Fantasy','Biography','History','Romance','Thriller','Self-Help','Science','Poetry','Graphic Novel','Classic']
+
+function parseBooks(data) {
+  if (!data.items || !data.items.length) return []
+  return data.items.map(item => {
+    const info = item.volumeInfo
+    const pages = info.pageCount || 250
+    const isNonFiction = info.categories?.some(c =>
+      ['biography','history','science','self-help','non-fiction'].some(k => c.toLowerCase().includes(k))
+    )
+    const words = pages * (isNonFiction ? 200 : 250)
+    const rawGenre = info.categories?.[0] || ''
+    const genre = GENRES.find(g => rawGenre.toLowerCase().includes(g.toLowerCase())) || 'Fiction'
+    return {
+      id: item.id,
+      title: info.title || 'Unknown Title',
+      author: (info.authors || ['Unknown']).join(', '),
+      pages, words, genre,
+      description: info.description?.slice(0, 300) || 'No description available.',
+      publishedDate: info.publishedDate?.slice(0, 4) || '',
+      cover: info.imageLinks?.thumbnail?.replace('http://', 'https://') || null,
+    }
+  })
+}
+
+async function searchBooks(query, setSearchSource) {
+  if (!query.trim()) return { results: [], source: 'none' }
+  setSearchSource('fetching')
+
+  const isAuthorSearch = query.toLowerCase().startsWith('author:')
+  const cleanQuery = isAuthorSearch ? query.slice(7).trim() : query
+  const apiQuery = isAuthorSearch ? 'inauthor:' + cleanQuery : cleanQuery
+  const url = 'https://www.googleapis.com/books/v1/volumes?q='
+    + encodeURIComponent(apiQuery)
+    + '&maxResults=8&langRestrict=en&printType=books'
+
+  for (let attempt = 1; attempt <= 30; attempt++) {
+    try {
+      const res = await fetch(url)
+      if (!res.ok) throw new Error('HTTP ' + res.status)
+      const data = await res.json()
+      const results = parseBooks(data)
+      if (results.length > 0) return { results, source: 'google' }
+      if (attempt < 30) await new Promise(r => setTimeout(r, 800))
+    } catch (e) {
+      if (attempt < 30) await new Promise(r => setTimeout(r, 800))
+    }
+  }
+  return { results: [], source: 'none' }
+}
+
+// ── Helpers ───────────────────────────────────────────────────────────────────
+function calcLevel(wordsRead) {
+  const sc = wordsRead / 60000
+  return READING_LEVELS[sc<1?0:sc<2?1:sc<4?2:sc<8?3:sc<14?4:sc<22?5:6]
+}
+
+function calcDiversity(genres) {
+  const vals = Object.values(genres)
+  const total = vals.reduce((a, b) => a + b, 0)
+  if (!total) return 0
+  const e = vals.reduce((acc, c) => { const p = c / total; return acc - p * Math.log2(p) }, 0)
+  return Math.round((e / Math.log2(14)) * 100)
+}
+
+function fmt(n) {
+  if (n >= 1e6) return (n / 1e6).toFixed(1) + 'M'
+  if (n >= 1000) return Math.round(n / 1000) + 'K'
+  return '' + n
+}
+
+// ── Styles ────────────────────────────────────────────────────────────────────
+const IS = { background:'rgba(255,255,255,0.06)', border:'1px solid rgba(255,255,255,0.12)', borderRadius:10, padding:'10px 14px', color:'#fff', fontSize:14, fontFamily:'inherit', outline:'none', boxSizing:'border-box' }
+const CS = { background:'rgba(255,255,255,0.03)', border:'1px solid rgba(255,255,255,0.07)', borderRadius:18, padding:24 }
+const SEC = { maxWidth:1100, margin:'0 auto', padding:'40px 24px' }
+
+function Btn({ variant='primary', onClick, disabled, children, style }) {
+  const s = {
+    padding:'10px 20px', borderRadius:10, border:'none', cursor:disabled?'not-allowed':'pointer',
+    fontWeight:700, fontSize:13, fontFamily:'inherit', opacity:disabled?0.5:1,
+    ...(variant==='primary' ? { background:'linear-gradient(135deg,#7c3aed,#4f46e5)', color:'#fff' }
+      : variant==='ghost' ? { background:'rgba(255,255,255,0.06)', color:'#888' }
+      : { background:'rgba(124,58,237,0.15)', color:'#c4b5fd', border:'1px solid rgba(124,58,237,0.4)' }),
+    ...style
+  }
+  return <button style={s} onClick={onClick} disabled={disabled}>{children}</button>
+}
+
+function Card({ children, style }) { return <div style={{ ...CS, ...style }}>{children}</div> }
+function Avi({ e, size=40 }) { return <div style={{ width:size, height:size, borderRadius:'50%', background:'linear-gradient(135deg,#2d1b69,#11998e)', display:'flex', alignItems:'center', justifyContent:'center', fontSize:size*0.45, flexShrink:0, border:'2px solid rgba(255,255,255,0.15)' }}>{e}</div> }
+function Medal({ rank }) { return rank<=3 ? <span style={{ fontSize:20 }}>{'🥇🥈🥉'[rank-1]}</span> : <span style={{ color:'#555', fontWeight:700, fontSize:14 }}>#{rank}</span> }
+function Tag({ children, purple }) { return <span style={{ background:purple?'rgba(124,58,237,0.2)':'rgba(255,255,255,0.06)', color:purple?'#c4b5fd':'#888', borderRadius:6, padding:'2px 10px', fontSize:12 }}>{children}</span> }
+function BookIcon() { return <div style={{ width:56, height:80, borderRadius:8, background:'linear-gradient(135deg,#2d1b69,#11998e)', flexShrink:0, display:'flex', alignItems:'center', justifyContent:'center', fontSize:28 }}>📖</div> }
+
+// ── LogBook ───────────────────────────────────────────────────────────────────
+function LogBook({ profile, onBookAdded, showToast, existingTitles }) {
+  const [q, setQ] = useState('')
+  const [results, setResults] = useState([])
+  const [searchSource, setSearchSource] = useState('idle')
+  const [adding, setAdding] = useState(null)
+  const [dateRead, setDateRead] = useState('')
+  const [saving, setSaving] = useState(false)
+
+  const go = async () => {
+  if (!q.trim()) return
+  setSearchSource('searching')
+  setResults([])
+  const { results: books, source } = await searchBooks(q, setSearchSource)
+  setResults(books)
+  setSearchSource(books.length === 0 ? 'none' : source)
+}
+
+  const add = async (book) => {
+    if (existingTitles.has(book.title.toLowerCase())) {
+      showToast('📖 You\'ve already logged this book!')
+      setAdding(null)
+      return
+    }
+    setSaving(true)
+    const { error } = await supabase.from('user_books').insert({
+      user_id: profile.id,
+      title: book.title,
+      author: book.author,
+      genre: book.genre,
+      words: book.words,
+      pages: book.pages,
+      published_date: book.publishedDate,
+      description: book.description,
+      date_read: dateRead || null,
+    })
+    setSaving(false)
+    if (error) { showToast('❌ Error saving book'); return }
+    setAdding(null)
+    setDateRead('')
+    showToast('✅ "' + book.title + '" added!')
+    onBookAdded()
+  }
+
+  const busy = searchSource === 'searching' || searchSource === 'fetching'
+
+  return (
+    <div style={SEC}>
+      <h2 style={{ fontFamily:"'Playfair Display',serif", fontSize:28, margin:'0 0 8px' }}>Log a Book</h2>
+      <p style={{ color:'#666', margin:'0 0 24px' }}>Search by title, author, or genre. Local library loads instantly; anything else is fetched from Google Books.</p>
+
+      <div style={{ display:'flex', gap:8, marginBottom:24 }}>
+        <input style={{ ...IS, flex:1, width:'auto' }} placeholder="e.g. Dune, Agatha Christie, Fantasy…"
+          value={q} onChange={e => setQ(e.target.value)} onKeyDown={e => e.key === 'Enter' && go()} />
+        <Btn onClick={go} disabled={busy} style={{ flexShrink:0, whiteSpace:'nowrap' }}>
+          {busy ? 'Searching…' : 'Search'}
+        </Btn>
+      </div>
+
+      {(searchSource === 'searching' || searchSource === 'fetching') && (
+  <div style={{ textAlign:'center', padding:'40px 0', color:'#666' }}>
+    <div style={{ fontSize:48, marginBottom:12 }}>🔍</div>
+    <div>Searching Google Books…</div>
+  </div>
+)}
+
+{searchSource === 'none' && (
+  <div style={{ textAlign:'center', padding:'40px 0', color:'#666' }}>
+    <div style={{ fontSize:48, marginBottom:12 }}>📭</div>
+    <div style={{ fontWeight:700, marginBottom:8 }}>No results found</div>
+    <div style={{ fontSize:13 }}>Try a different title, author, or ISBN.</div>
+  </div>
+)}
+
+{searchSource === 'error' && (
+  <div style={{ background:'rgba(239,68,68,0.1)', border:'1px solid rgba(239,68,68,0.3)', borderRadius:12, padding:'14px 18px', color:'#fca5a5', fontSize:13 }}>
+    ⚠️ Could not reach Google Books. Check your internet connection and try again.
+  </div>
+)}
+
+      <div style={{ display:'flex', flexDirection:'column', gap:14 }}>
+        {results.map(book => (
+          <Card key={book.id} style={{ display:'flex', gap:16, alignItems:'flex-start' }}>
+            {book.cover
+  ? <img src={book.cover} alt={book.title} style={{ width:56, height:80, objectFit:'cover', borderRadius:8, flexShrink:0 }} />
+  : <BookIcon />
+}
+            <div style={{ flex:1, minWidth:0 }}>
+              <div style={{ fontWeight:700, fontSize:16, marginBottom:4 }}>{book.title}</div>
+              <div style={{ color:'#888', fontSize:13, marginBottom:8 }}>{book.author} · {book.publishedDate}</div>
+              <div style={{ display:'flex', gap:8, flexWrap:'wrap', marginBottom:8 }}>
+                <Tag purple>{book.genre}</Tag>
+                <Tag>~{fmt(book.words)} words</Tag>
+                <Tag>{book.pages} pages</Tag>
+              </div>
+              <p style={{ color:'#666', fontSize:12, margin:0, lineHeight:1.5 }}>{book.description}</p>
+            </div>
+            <div style={{ flexShrink:0 }}>
+              {existingTitles.has(book.title.toLowerCase()) ? (
+                <span style={{ color:'#555', fontSize:12, fontWeight:700 }}>✓ Added</span>
+              ) : adding?.id === book.id ? (
+                <div style={{ display:'flex', flexDirection:'column', gap:8, width:160 }}>
+                  <label style={{ color:'#888', fontSize:11 }}>Date read (optional)</label>
+                  <input type='date' style={{ ...IS, fontSize:12, padding:'8px 10px' }}
+                    value={dateRead} onChange={e => setDateRead(e.target.value)} />
+                  <Btn onClick={() => add(book)} disabled={saving}>{saving ? 'Saving…' : '✓ Confirm'}</Btn>
+                  <Btn variant='ghost' onClick={() => { setAdding(null); setDateRead('') }}>Cancel</Btn>
+                </div>
+              ) : (
+                <Btn variant='outline' onClick={() => setAdding(book)}>+ Add</Btn>
+              )}
+            </div>
+          </Card>
+        ))}
+      </div>
+    </div>
+  )
+}
+
+// ── BookRow — book entry with editable date ──────────────────────────────────
+function BookRow({ book, onRemove, onDateChange }) {
+  const [editing, setEditing] = useState(false)
+  const [dateVal, setDateVal] = useState(book.date_read ? book.date_read.slice(0, 10) : '')
+
+  useEffect(() => {
+    setDateVal(book.date_read ? book.date_read.slice(0, 10) : '')
+  }, [book.date_read])
+
+  const save = async () => {
+    await onDateChange(book.id, dateVal)
+    setEditing(false)
+  }
+
+  return (
+    <div style={{ display:'flex', gap:14, alignItems:'center', padding:'12px 0', borderBottom:'1px solid rgba(255,255,255,0.05)' }}>
+      <div style={{ width:36, height:50, borderRadius:6, background:'linear-gradient(135deg,#2d1b69,#11998e)', flexShrink:0, display:'flex', alignItems:'center', justifyContent:'center', fontSize:18 }}>📖</div>
+      <div style={{ flex:1, minWidth:0 }}>
+        <div style={{ fontWeight:700, fontSize:14, whiteSpace:'nowrap', overflow:'hidden', textOverflow:'ellipsis' }}>{book.title}</div>
+        <div style={{ color:'#666', fontSize:12, marginBottom:4 }}>{book.author}</div>
+        {editing ? (
+          <div style={{ display:'flex', gap:8, alignItems:'center', flexWrap:'wrap' }}>
+            <input type='date' value={dateVal} onChange={e => setDateVal(e.target.value)}
+              style={{ background:'rgba(255,255,255,0.06)', border:'1px solid rgba(255,255,255,0.12)', borderRadius:6, padding:'4px 8px', color:'#fff', fontSize:12, fontFamily:'inherit', outline:'none' }} />
+            <button onClick={save} style={{ background:'linear-gradient(135deg,#7c3aed,#4f46e5)', border:'none', color:'#fff', borderRadius:6, padding:'4px 10px', cursor:'pointer', fontSize:12, fontFamily:'inherit' }}>Save</button>
+            <button onClick={() => setEditing(false)} style={{ background:'rgba(255,255,255,0.06)', border:'none', color:'#888', borderRadius:6, padding:'4px 10px', cursor:'pointer', fontSize:12, fontFamily:'inherit' }}>Cancel</button>
+          </div>
+        ) : (
+          <button onClick={() => setEditing(true)} style={{ background:'none', border:'none', color:'#555', cursor:'pointer', fontSize:11, padding:0, fontFamily:'inherit', textAlign:'left' }}>
+            📅 {book.date_read ? new Date(book.date_read).toLocaleDateString() : 'Add date read'}
+          </button>
+        )}
+      </div>
+      <div style={{ display:'flex', flexDirection:'column', alignItems:'flex-end', gap:4, flexShrink:0 }}>
+        <span style={{ background:'rgba(124,58,237,0.2)', color:'#c4b5fd', borderRadius:6, padding:'2px 10px', fontSize:12 }}>{book.genre}</span>
+        <span style={{ color:'#555', fontSize:12 }}>{Math.round(book.words / 1000)}K words</span>
+        <button onClick={() => onRemove(book.id, book.title)} style={{ background:'none', border:'none', color:'#444', cursor:'pointer', fontSize:11, padding:0, fontFamily:'inherit' }}>🗑 Remove</button>
+      </div>
+    </div>
+  )
+}
+
+// ── FriendBooksModal ──────────────────────────────────────────────────────────
+function FriendBooksModal({ friend, onClose }) {
+  const [books, setBooks] = useState([])
+  const [loading, setLoading] = useState(true)
+
+  useEffect(() => {
+    supabase
+      .from('user_books')
+      .select('*')
+      .eq('user_id', friend.id)
+      .order('added_at', { ascending: false })
+      .then(({ data }) => { setBooks(data || []); setLoading(false) })
+  }, [friend.id])
+
+  return (
+    <div
+      onClick={onClose}
+      style={{ position:'fixed', inset:0, background:'rgba(0,0,0,0.7)', backdropFilter:'blur(4px)', zIndex:200, display:'flex', alignItems:'center', justifyContent:'center', padding:24 }}
+    >
+      <div
+        onClick={e => e.stopPropagation()}
+        style={{ background:'#0f0f1a', border:'1px solid rgba(255,255,255,0.1)', borderRadius:20, width:'100%', maxWidth:560, maxHeight:'80vh', display:'flex', flexDirection:'column', overflow:'hidden' }}
+      >
+        <div style={{ padding:'24px 24px 16px', borderBottom:'1px solid rgba(255,255,255,0.07)', display:'flex', alignItems:'center', gap:14 }}>
+          <Avi e={friend.avatar || '📚'} size={44} />
+          <div style={{ flex:1 }}>
+            <div style={{ fontWeight:700, fontSize:17 }}>{friend.display_name}'s Library</div>
+            <div style={{ color:'#555', fontSize:12 }}>@{friend.username} · {books.length} {books.length === 1 ? 'book' : 'books'}</div>
+          </div>
+          <button onClick={onClose} style={{ background:'rgba(255,255,255,0.06)', border:'none', color:'#888', borderRadius:8, width:32, height:32, cursor:'pointer', fontSize:16, display:'flex', alignItems:'center', justifyContent:'center' }}>✕</button>
+        </div>
+        <div style={{ overflowY:'auto', flex:1, padding:'16px 24px' }}>
+          {loading ? (
+            <div style={{ textAlign:'center', padding:'40px 0', color:'#666' }}>
+              <div style={{ fontSize:36, marginBottom:12 }}>📚</div>
+              <div>Loading books…</div>
+            </div>
+          ) : books.length === 0 ? (
+            <div style={{ textAlign:'center', padding:'40px 0', color:'#666' }}>
+              <div style={{ fontSize:36, marginBottom:12 }}>📭</div>
+              <div>{friend.display_name} hasn't logged any books yet.</div>
+            </div>
+          ) : (
+            <div style={{ display:'flex', flexDirection:'column', gap:0 }}>
+              {books.map((book, i) => (
+                <div key={book.id} style={{ display:'flex', gap:14, alignItems:'center', padding:'12px 0', borderBottom: i < books.length - 1 ? '1px solid rgba(255,255,255,0.05)' : 'none' }}>
+                  <div style={{ width:36, height:50, borderRadius:6, background:'linear-gradient(135deg,#2d1b69,#11998e)', flexShrink:0, display:'flex', alignItems:'center', justifyContent:'center', fontSize:18 }}>📖</div>
+                  <div style={{ flex:1, minWidth:0 }}>
+                    <div style={{ fontWeight:700, fontSize:14, whiteSpace:'nowrap', overflow:'hidden', textOverflow:'ellipsis' }}>{book.title}</div>
+                    <div style={{ color:'#666', fontSize:12 }}>{book.author}</div>
+                  </div>
+                  <div style={{ display:'flex', flexDirection:'column', alignItems:'flex-end', gap:4, flexShrink:0 }}>
+                    <Tag purple>{book.genre}</Tag>
+                    <span style={{ color:'#555', fontSize:12 }}>{fmt(book.words)} words</span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  )
+}
+
+// ── Friends ───────────────────────────────────────────────────────────────────
+function Friends({ profile, showToast }) {
+  const [q, setQ] = useState('')
+  const [friends, setFriends] = useState([])
+  const [searchResults, setSearchResults] = useState([])
+  const [searching, setSearching] = useState(false)
+  const [viewingBooks, setViewingBooks] = useState(null)
+
+  useEffect(() => { loadFriends() }, [])
+
+  const loadFriends = async () => {
+    const { data } = await supabase
+      .from('friendships')
+      .select('friend_id, profiles!friendships_friend_id_fkey(id, display_name, username, avatar)')
+      .eq('user_id', profile.id)
+    if (data) setFriends(data.map(f => f.profiles))
+  }
+
+  const searchUsers = async () => {
+    if (!q.trim()) return
+    setSearching(true)
+    const { data } = await supabase
+      .from('profiles')
+      .select('id, display_name, username, avatar')
+      .or(`username.ilike.%${q}%,display_name.ilike.%${q}%`)
+      .neq('id', profile.id)
+      .limit(10)
+    setSearchResults(data || [])
+    setSearching(false)
+  }
+
+  const addFriend = async (friendId) => {
+    const { error } = await supabase.from('friendships').insert({ user_id: profile.id, friend_id: friendId })
+    if (error) { showToast('❌ Could not add friend'); return }
+    showToast('👋 Friend added!')
+    loadFriends()
+    setSearchResults(prev => prev.filter(u => u.id !== friendId))
+  }
+
+  const friendIds = new Set(friends.map(f => f.id))
+
+  return (
+    <div style={SEC}>
+      <h2 style={{ fontFamily:"'Playfair Display',serif", fontSize:28, margin:'0 0 8px' }}>Friends</h2>
+      <p style={{ color:'#666', margin:'0 0 32px' }}>Find readers by username or display name and compete together.</p>
+
+      {friends.length > 0 && (
+        <div style={{ marginBottom:40 }}>
+          <div style={{ fontSize:11, textTransform:'uppercase', letterSpacing:2, color:'#555', marginBottom:16 }}>Your Friends</div>
+          <div style={{ display:'grid', gridTemplateColumns:'repeat(auto-fill,minmax(260px,1fr))', gap:14 }}>
+            {friends.map(u => (
+              <Card key={u.id}>
+                <div style={{ display:'flex', gap:12, alignItems:'center' }}>
+                  <Avi e={u.avatar || '📚'} size={44} />
+                  <div style={{ flex:1 }}>
+                    <div style={{ fontWeight:700 }}>{u.display_name}</div>
+                    <div style={{ color:'#555', fontSize:12 }}>@{u.username}</div>
+                  </div>
+                  <Btn variant='outline' onClick={() => setViewingBooks(u)} style={{ flexShrink:0, fontSize:12, padding:'6px 12px' }}>View books</Btn>
+                </div>
+              </Card>
+            ))}
+          </div>
+        </div>
+      )}
+
+      <div style={{ fontSize:11, textTransform:'uppercase', letterSpacing:2, color:'#555', marginBottom:16 }}>Find Readers</div>
+      <div style={{ display:'flex', gap:8, marginBottom:20 }}>
+        <input style={{ ...IS, flex:1, width:'auto' }} placeholder="Search by name or username…"
+          value={q} onChange={e => setQ(e.target.value)} onKeyDown={e => e.key === 'Enter' && searchUsers()} />
+        <Btn onClick={searchUsers} disabled={searching} style={{ flexShrink:0, whiteSpace:'nowrap' }}>
+          {searching ? 'Searching…' : 'Search'}
+        </Btn>
+      </div>
+
+      <div style={{ display:'flex', flexDirection:'column', gap:10 }}>
+        {searchResults.filter(u => !friendIds.has(u.id)).map(u => (
+          <Card key={u.id} style={{ display:'flex', alignItems:'center', gap:14 }}>
+            <Avi e={u.avatar || '📚'} size={44} />
+            <div style={{ flex:1 }}>
+              <div style={{ fontWeight:700 }}>{u.display_name}</div>
+              <div style={{ color:'#555', fontSize:12 }}>@{u.username}</div>
+            </div>
+            <Btn variant='outline' onClick={() => addFriend(u.id)}>+ Add</Btn>
+          </Card>
+        ))}
+      </div>
+
+      {viewingBooks && <FriendBooksModal friend={viewingBooks} onClose={() => setViewingBooks(null)} />}
+    </div>
+  )
+}
+
+// ── Main Dashboard ────────────────────────────────────────────────────────────
+export default function Dashboard({ session }) {
+  const [view, setView] = useState('dashboard')
+  const [profile, setProfile] = useState(null)
+  const [books, setBooks] = useState([])
+  const [leaderboard, setLeaderboard] = useState([])
+  const [friendBoard, setFriendBoard] = useState([])
+  const [sort, setSort] = useState('wordsRead')
+  const [toast, setToast] = useState(null)
+  const [loading, setLoading] = useState(true)
+
+  const showToast = useCallback(msg => { setToast(msg); setTimeout(() => setToast(null), 3000) }, [])
+
+  useEffect(() => { loadAll() }, [])
+
+  const loadAll = async () => {
+    setLoading(true)
+    await Promise.all([loadProfile(), loadBooks(), loadLeaderboard()])
+    setLoading(false)
+  }
+
+  const loadProfile = async () => {
+    const { data } = await supabase.from('profiles').select('*').eq('id', session.user.id).single()
+    if (data) setProfile(data)
+  }
+
+  const loadBooks = async () => {
+    const { data } = await supabase.from('user_books').select('*').eq('user_id', session.user.id).order('added_at', { ascending: false })
+    if (data) setBooks(data)
+  }
+
+  const loadLeaderboard = async () => {
+    // Load all profiles with their books for stats
+    const { data: profiles } = await supabase.from('profiles').select('*')
+    const { data: allBooks } = await supabase.from('user_books').select('*')
+    const { data: friendships } = await supabase.from('friendships').select('friend_id').eq('user_id', session.user.id)
+
+    if (!profiles || !allBooks) return
+
+    const friendIds = new Set((friendships || []).map(f => f.friend_id))
+
+    const stats = profiles.map(p => {
+      const pBooks = allBooks.filter(b => b.user_id === p.id)
+      const genres = {}
+      let wordsRead = 0
+      for (const b of pBooks) {
+        wordsRead += b.words
+        genres[b.genre] = (genres[b.genre] || 0) + 1
+      }
+      return { ...p, wordsRead, booksRead: pBooks.length, genres, isFriend: friendIds.has(p.id), isMe: p.id === session.user.id }
+    })
+
+    setLeaderboard(stats.sort((a, b) => b.wordsRead - a.wordsRead))
+    const myStats = stats.find(s => s.isMe)
+    setFriendBoard(stats.filter(s => s.isMe || s.isFriend).sort((a, b) => b.wordsRead - a.wordsRead))
+    if (myStats) setProfile(prev => ({ ...prev, ...myStats }))
+  }
+
+  const removeBook = async (bookId, bookTitle) => {
+    const { error } = await supabase.from('user_books').delete().eq('id', bookId).eq('user_id', session.user.id)
+    if (error) { showToast('❌ Error removing book'); return }
+    showToast('🗑️ "' + bookTitle + '" removed')
+    loadAll()
+  }
+
+  const updateDateRead = async (bookId, date) => {
+    const { error } = await supabase.from('user_books').update({ date_read: date || null }).eq('id', bookId).eq('user_id', session.user.id)
+    if (error) { showToast('❌ Error updating date'); return }
+    showToast('📅 Date updated!')
+    loadBooks()
+  }
+
+  const signOut = () => supabase.auth.signOut()
+
+  if (loading || !profile) {
+    return (
+      <div style={{ minHeight:'100vh', background:'#0a0a0f', display:'flex', alignItems:'center', justifyContent:'center', color:'#666', fontFamily:"'DM Sans',sans-serif" }}>
+        <div style={{ textAlign:'center' }}>
+          <div style={{ fontSize:48, marginBottom:16 }}>📚</div>
+          <div>Loading your library…</div>
+        </div>
+      </div>
+    )
+  }
+
+  const wordsRead = books.reduce((sum, b) => sum + b.words, 0)
+  const genres = books.reduce((acc, b) => { acc[b.genre] = (acc[b.genre] || 0) + 1; return acc }, {})
+  const level = calcLevel(wordsRead)
+  const dv = calcDiversity(genres)
+  const lvIdx = READING_LEVELS.indexOf(level)
+  const genreEntries = Object.entries(genres).sort((a, b) => b[1] - a[1])
+  const maxG = Math.max(...genreEntries.map(([, v]) => v), 1)
+
+  const getSortVal = (u) => sort === 'wordsRead' ? fmt(u.wordsRead) : sort === 'booksRead' ? u.booksRead + ' books' : calcDiversity(u.genres) + '%'
+
+  const NAV = [
+    { key:'dashboard', label:'Dashboard' },
+    { key:'log', label:'Log Book' },
+    { key:'leaderboard', label:'Leaderboard' },
+    { key:'friends', label:'Friends' },
+    { key:'stats', label:'My Stats' },
+  ]
+
+  function SC({ label, value, sub, accent }) {
+    return (
+      <div style={{ background:'rgba(255,255,255,0.04)', border:'1px solid '+(accent||'rgba(255,255,255,0.1)'), borderRadius:16, padding:'20px 24px', display:'flex', flexDirection:'column', gap:4, position:'relative', overflow:'hidden' }}>
+        <div style={{ position:'absolute', top:0, right:0, width:80, height:80, background:`radial-gradient(circle at top right,${accent||'#a78bfa'}22,transparent 70%)` }} />
+        <span style={{ fontSize:11, textTransform:'uppercase', letterSpacing:2, color:'#888' }}>{label}</span>
+        <span style={{ fontSize:32, fontWeight:800, color:'#fff', fontFamily:"'Playfair Display',serif", lineHeight:1.1 }}>{value}</span>
+        {sub && <span style={{ fontSize:12, color:'#666' }}>{sub}</span>}
+      </div>
+    )
+  }
+
+  function Row({ u, i }) {
+    return (
+      <div style={{ display:'flex', alignItems:'center', gap:12, borderBottom:'1px solid rgba(255,255,255,0.05)', background:u.isMe?'rgba(124,58,237,0.06)':'transparent', margin:'0 -24px', padding:'14px 24px' }}>
+        <div style={{ width:32, textAlign:'center' }}><Medal rank={i+1} /></div>
+        <Avi e={u.avatar||'📚'} size={36} />
+        <div style={{ flex:1, minWidth:0 }}>
+          <div style={{ fontWeight:u.isMe?700:500, fontSize:14 }}>{u.display_name}{u.isMe && <span style={{ color:'#7c3aed', fontSize:11, marginLeft:6 }}>YOU</span>}</div>
+          <div style={{ color:'#555', fontSize:11 }}>@{u.username}</div>
+        </div>
+        <div style={{ textAlign:'right' }}>
+          <div style={{ fontWeight:700, color:'#c4b5fd', fontSize:15 }}>{getSortVal(u)}</div>
+          <div style={{ fontSize:11, color:'#444' }}>{calcLevel(u.wordsRead)}</div>
+        </div>
+      </div>
+    )
+  }
+
+  const DashboardView = (
+    <div style={SEC}>
+      <div style={{ display:'flex', alignItems:'center', gap:16, marginBottom:32 }}>
+        <Avi e={profile.avatar||'📚'} size={56} />
+        <div>
+          <h1 style={{ margin:0, fontFamily:"'Playfair Display',serif", fontSize:28, fontWeight:900 }}>{profile.display_name}</h1>
+          <p style={{ margin:0, color:'#666', fontSize:14 }}>@{profile.username} · <span style={{ color:'#a78bfa' }}>{level}</span></p>
+        </div>
+      </div>
+      <div style={{ display:'grid', gridTemplateColumns:'repeat(auto-fill,minmax(200px,1fr))', gap:16, marginBottom:32 }}>
+        <SC label="Words Read" value={fmt(wordsRead)} sub="lifetime" accent="#7c3aed" />
+        <SC label="Books Read" value={books.length} sub="completed" accent="#0ea5e9" />
+        <SC label="Genre Diversity" value={dv+'%'} sub={Object.keys(genres).length+' genres'} accent="#f59e0b" />
+        <SC label="Reading Level" value={level.split(' ')[0]} sub={level.includes(' ')?level.split(' ').slice(1).join(' '):''} accent="#10b981" />
+      </div>
+      {books.length === 0 ? (
+        <Card style={{ textAlign:'center', padding:'60px 40px' }}>
+          <div style={{ fontSize:64, marginBottom:16 }}>📖</div>
+          <h2 style={{ fontFamily:"'Playfair Display',serif", margin:'0 0 8px' }}>Start Your Journey</h2>
+          <p style={{ color:'#666', marginBottom:24 }}>Log your first book to track stats and compete with friends.</p>
+          <Btn onClick={() => setView('log')}>Log a Book</Btn>
+        </Card>
+      ) : (
+        <Card>
+          <h3 style={{ margin:'0 0 20px', fontFamily:"'Playfair Display',serif", fontSize:18 }}>Recently Read</h3>
+          {books.slice(0, 5).map((book, i) => (
+            <div key={book.id} style={{ display:'flex', gap:14, alignItems:'center', padding:'12px 0', borderBottom:'1px solid rgba(255,255,255,0.05)' }}>
+              <div style={{ width:40, height:56, borderRadius:6, background:'linear-gradient(135deg,#2d1b69,#11998e)', flexShrink:0, display:'flex', alignItems:'center', justifyContent:'center', fontSize:20 }}>📖</div>
+              <div style={{ flex:1, minWidth:0 }}>
+                <div style={{ fontWeight:700, fontSize:14, whiteSpace:'nowrap', overflow:'hidden', textOverflow:'ellipsis' }}>{book.title}</div>
+                <div style={{ color:'#666', fontSize:12 }}>{book.author}</div>
+              </div>
+              <div style={{ display:'flex', flexDirection:'column', alignItems:'flex-end', gap:6, flexShrink:0 }}>
+                <div style={{ color:'#a78bfa', fontWeight:700, fontSize:13 }}>{fmt(book.words)} words</div>
+                <Tag purple>{book.genre}</Tag>
+                <button onClick={() => removeBook(book.id, book.title)} style={{ background:'none', border:'none', color:'#444', cursor:'pointer', fontSize:11, padding:0, fontFamily:'inherit' }}>🗑 Remove</button>
+              </div>
+            </div>
+          ))}
+        </Card>
+      )}
+      {friendBoard.length > 1 && (
+        <Card style={{ marginTop:24 }}>
+          <div style={{ display:'flex', justifyContent:'space-between', alignItems:'center', marginBottom:16 }}>
+            <h3 style={{ margin:0, fontFamily:"'Playfair Display',serif", fontSize:18 }}>Friends Activity</h3>
+            <Btn variant='ghost' onClick={() => setView('leaderboard')}>Full Leaderboard →</Btn>
+          </div>
+          {friendBoard.slice(0, 4).map((u, i) => (
+            <div key={u.id} style={{ display:'flex', alignItems:'center', gap:12, padding:'8px 0' }}>
+              <Medal rank={i+1} /><Avi e={u.avatar||'📚'} size={32} />
+              <span style={{ flex:1, fontWeight:u.isMe?700:500 }}>{u.display_name}{u.isMe?' (you)':''}</span>
+              <span style={{ color:'#a78bfa', fontWeight:700 }}>{fmt(u.wordsRead)}</span>
+            </div>
+          ))}
+        </Card>
+      )}
+    </div>
+  )
+
+  const LeaderboardView = (
+    <div style={SEC}>
+      <h2 style={{ fontFamily:"'Playfair Display',serif", fontSize:28, margin:'0 0 8px' }}>Leaderboards</h2>
+      <p style={{ color:'#666', margin:'0 0 24px' }}>See how you stack up against friends and the world.</p>
+      <div style={{ display:'flex', gap:8, marginBottom:32, flexWrap:'wrap', alignItems:'center' }}>
+        <span style={{ color:'#555', fontSize:13, marginRight:4 }}>Rank by:</span>
+        {[{key:'wordsRead',label:'Words Read'},{key:'booksRead',label:'Books'},{key:'diversity',label:'Genre Diversity'}].map(o => (
+          <Btn key={o.key} variant={sort===o.key?'primary':'ghost'} onClick={() => setSort(o.key)} style={{ padding:'8px 16px', fontSize:12 }}>{o.label}</Btn>
+        ))}
+      </div>
+      <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr', gap:24 }}>
+        <Card>
+          <h3 style={{ margin:'0 0 20px', fontFamily:"'Playfair Display',serif", fontSize:18 }}>🤝 Friends</h3>
+          {friendBoard.length <= 1
+            ? <div style={{ textAlign:'center', padding:'30px 0', color:'#555' }}><div style={{ fontSize:32, marginBottom:8 }}>👥</div>Add friends to compete!</div>
+            : friendBoard.sort((a,b) => sort==='wordsRead'?b.wordsRead-a.wordsRead:sort==='booksRead'?b.booksRead-a.booksRead:calcDiversity(b.genres)-calcDiversity(a.genres)).map((u, i) => <Row key={u.id} u={u} i={i} />)
+          }
+        </Card>
+        <Card>
+          <h3 style={{ margin:'0 0 20px', fontFamily:"'Playfair Display',serif", fontSize:18 }}>🌍 Global</h3>
+          {leaderboard.sort((a,b) => sort==='wordsRead'?b.wordsRead-a.wordsRead:sort==='booksRead'?b.booksRead-a.booksRead:calcDiversity(b.genres)-calcDiversity(a.genres)).map((u, i) => <Row key={u.id} u={u} i={i} />)}
+        </Card>
+      </div>
+    </div>
+  )
+
+  const StatsView = (
+    <div style={SEC}>
+      <h2 style={{ fontFamily:"'Playfair Display',serif", fontSize:28, margin:'0 0 8px' }}>Your Stats</h2>
+      <p style={{ color:'#666', margin:'0 0 32px' }}>Your reading profile and achievements.</p>
+      <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr', gap:24, marginBottom:24 }}>
+        <Card>
+          <h3 style={{ margin:'0 0 20px', fontFamily:"'Playfair Display',serif", fontSize:18 }}>Reading Level</h3>
+          {READING_LEVELS.map((lvl, i) => (
+            <div key={lvl} style={{ display:'flex', alignItems:'center', gap:12, padding:'10px 0', borderBottom:i<READING_LEVELS.length-1?'1px solid rgba(255,255,255,0.04)':'none' }}>
+              <div style={{ width:8, height:8, borderRadius:'50%', background:i===lvIdx?'#c4b5fd':i<lvIdx?'#4f46e5':'#222' }} />
+              <span style={{ fontWeight:i===lvIdx?800:400, color:i===lvIdx?'#c4b5fd':i<lvIdx?'#666':'#333', fontSize:i===lvIdx?15:13 }}>{lvl}</span>
+              {i===lvIdx && <span style={{ marginLeft:'auto', background:'rgba(124,58,237,0.3)', color:'#c4b5fd', borderRadius:6, padding:'2px 10px', fontSize:11, fontWeight:700 }}>CURRENT</span>}
+            </div>
+          ))}
+        </Card>
+        <Card>
+          <h3 style={{ margin:'0 0 20px', fontFamily:"'Playfair Display',serif", fontSize:18 }}>Genre Breakdown</h3>
+          {genreEntries.length === 0
+            ? <div style={{ textAlign:'center', padding:'30px 0', color:'#555' }}>Log books to see genre stats</div>
+            : genreEntries.map(([g, c]) => (
+              <div key={g} style={{ marginBottom:10 }}>
+                <div style={{ display:'flex', justifyContent:'space-between', fontSize:13, marginBottom:4 }}><span>{g}</span><span style={{ color:'#666' }}>{c} {c===1?'book':'books'}</span></div>
+                <div style={{ height:6, background:'rgba(255,255,255,0.06)', borderRadius:3, overflow:'hidden' }}>
+                  <div style={{ height:'100%', borderRadius:3, background:'linear-gradient(90deg,#7c3aed,#4f46e5)', width:(c/maxG*100)+'%' }} />
+                </div>
+              </div>
+            ))
+          }
+          {genreEntries.length > 0 && (
+            <div style={{ marginTop:16, paddingTop:16, borderTop:'1px solid rgba(255,255,255,0.06)', display:'flex', justifyContent:'space-between' }}>
+              <span style={{ color:'#666', fontSize:13 }}>Diversity score</span>
+              <span style={{ color:'#c4b5fd', fontWeight:700 }}>{dv}%</span>
+            </div>
+          )}
+        </Card>
+      </div>
+      <Card style={{ marginBottom:24 }}>
+        <h3 style={{ margin:'0 0 20px', fontFamily:"'Playfair Display',serif", fontSize:18 }}>All Books</h3>
+        {books.length === 0
+          ? <div style={{ textAlign:'center', padding:'20px 0', color:'#555' }}>No books logged yet.</div>
+          : books.map(book => <BookRow key={book.id} book={book} onRemove={removeBook} onDateChange={updateDateRead} />)
+        }
+      </Card>
+
+      <Card>
+        <h3 style={{ margin:'0 0 20px', fontFamily:"'Playfair Display',serif", fontSize:18 }}>Achievements</h3>
+        <div style={{ display:'grid', gridTemplateColumns:'repeat(auto-fill,minmax(160px,1fr))', gap:12 }}>
+          {[
+            { icon:'📖', label:'First Book', earned:books.length>=1 },
+            { icon:'📚', label:'Bookworm', earned:books.length>=5 },
+            { icon:'🏆', label:'Century Club', earned:books.length>=10 },
+            { icon:'🌍', label:'Genre Explorer', earned:Object.keys(genres).length>=5 },
+            { icon:'🎭', label:'Genre Master', earned:Object.keys(genres).length>=10 },
+            { icon:'💎', label:'Million Words', earned:wordsRead>=1e6 },
+          ].map(a => (
+            <div key={a.label} style={{ background:a.earned?'rgba(124,58,237,0.15)':'rgba(255,255,255,0.02)', border:'1px solid '+(a.earned?'rgba(124,58,237,0.4)':'rgba(255,255,255,0.05)'), borderRadius:12, padding:'16px 14px', textAlign:'center', opacity:a.earned?1:0.4 }}>
+              <div style={{ fontSize:28, marginBottom:8 }}>{a.icon}</div>
+              <div style={{ fontSize:12, fontWeight:700, color:a.earned?'#c4b5fd':'#555' }}>{a.label}</div>
+            </div>
+          ))}
+        </div>
+      </Card>
+    </div>
+  )
+
+  return (
+    <>
+      <link href="https://fonts.googleapis.com/css2?family=Playfair+Display:wght@700;900&family=DM+Sans:wght@400;500;700&display=swap" rel="stylesheet" />
+      <div style={{ minHeight:'100vh', background:'#0a0a0f', color:'#e8e8f0', fontFamily:"'DM Sans',sans-serif", display:'flex', flexDirection:'column' }}>
+        <nav style={{ background:'rgba(10,10,20,0.95)', backdropFilter:'blur(20px)', borderBottom:'1px solid rgba(255,255,255,0.06)', padding:'0 24px', display:'flex', alignItems:'center', position:'sticky', top:0, zIndex:100, overflowX:'auto' }}>
+          <div style={{ display:'flex', alignItems:'center', gap:8, marginRight:24, padding:'18px 0', flexShrink:0 }}>
+            <span style={{ fontSize:20 }}>📚</span>
+            <span style={{ fontFamily:"'Playfair Display',serif", fontWeight:900, fontSize:18, color:'#c4b5fd' }}>PageRace</span>
+          </div>
+          {NAV.map(n => (
+            <div key={n.key} onClick={() => setView(n.key)} style={{ padding:'18px 14px', cursor:'pointer', fontSize:13, fontWeight:view===n.key?700:500, color:view===n.key?'#c4b5fd':'#666', borderBottom:view===n.key?'2px solid #c4b5fd':'2px solid transparent', transition:'all 0.2s', letterSpacing:0.5, textTransform:'uppercase', whiteSpace:'nowrap', flexShrink:0 }}>
+              {n.label}
+            </div>
+          ))}
+          <div style={{ marginLeft:'auto', display:'flex', alignItems:'center', gap:12, flexShrink:0, paddingLeft:16 }}>
+            <Avi e={profile.avatar||'📚'} size={32} />
+            <span style={{ fontSize:13, color:'#888' }}>{profile.display_name}</span>
+            <button onClick={signOut} style={{ background:'rgba(255,255,255,0.06)', border:'none', color:'#666', borderRadius:8, padding:'6px 12px', cursor:'pointer', fontSize:12, fontFamily:'inherit' }}>Sign out</button>
+          </div>
+        </nav>
+
+        <div style={{ background:'linear-gradient(135deg,rgba(124,58,237,0.15),rgba(79,70,229,0.05))', borderBottom:'1px solid rgba(124,58,237,0.1)', padding:'10px 24px', display:'flex', alignItems:'center', gap:16 }}>
+          <span style={{ color:'#a78bfa', fontSize:12, fontWeight:700, letterSpacing:1, textTransform:'uppercase', flexShrink:0 }}>{level}</span>
+          <div style={{ flex:1, height:4, background:'rgba(255,255,255,0.06)', borderRadius:2 }}>
+            <div style={{ height:'100%', borderRadius:2, background:'linear-gradient(90deg,#7c3aed,#c4b5fd)', width:Math.min(wordsRead/5000, 100)+'%', transition:'width 0.8s' }} />
+          </div>
+          <span style={{ color:'#555', fontSize:12, flexShrink:0 }}>{fmt(wordsRead)} / 500K words</span>
+        </div>
+
+        <div style={{ flex:1 }}>
+          {view === 'dashboard' && DashboardView}
+          {view === 'log' && <LogBook profile={{ id: session.user.id }} onBookAdded={loadAll} showToast={showToast} existingTitles={new Set(books.map(b => b.title.toLowerCase()))} />}
+          {view === 'leaderboard' && LeaderboardView}
+          {view === 'friends' && <Friends profile={{ id: session.user.id }} showToast={showToast} />}
+          {view === 'stats' && StatsView}
+        </div>
+
+        {toast && (
+          <div style={{ position:'fixed', bottom:32, left:'50%', transform:'translateX(-50%)', background:'#1a1a2e', border:'1px solid rgba(124,58,237,0.4)', borderRadius:12, padding:'14px 24px', color:'#fff', boxShadow:'0 8px 32px rgba(0,0,0,0.5)', zIndex:1000, fontSize:14, fontWeight:600, whiteSpace:'nowrap' }}>
+            {toast}
+          </div>
+        )}
+      </div>
+    </>
+  )
+}
