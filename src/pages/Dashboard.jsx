@@ -117,8 +117,125 @@ function Medal({ rank }) { return rank<=3 ? <span style={{ fontSize:20 }}>{'🥇
 function Tag({ children, purple }) { return <span style={{ background:purple?'rgba(124,58,237,0.2)':'rgba(255,255,255,0.06)', color:purple?'#c4b5fd':'#888', borderRadius:6, padding:'2px 10px', fontSize:12 }}>{children}</span> }
 function BookIcon() { return <div style={{ width:56, height:80, borderRadius:8, background:'linear-gradient(135deg,#2d1b69,#11998e)', flexShrink:0, display:'flex', alignItems:'center', justifyContent:'center', fontSize:28 }}>📖</div> }
 
+// ── Goodreads CSV helpers ─────────────────────────────────────────────────────
+function parseCSVLine(line) {
+  const result = []
+  let cur = '', inQuote = false
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]
+    if (ch === '"') {
+      if (inQuote && line[i + 1] === '"') { cur += '"'; i++ }
+      else inQuote = !inQuote
+    } else if (ch === ',' && !inQuote) {
+      result.push(cur); cur = ''
+    } else {
+      cur += ch
+    }
+  }
+  result.push(cur)
+  return result
+}
+
+function GoodreadsImport({ profile, onImported, showToast, existingTitles }) {
+  const [preview, setPreview] = useState(null)
+  const [importing, setImporting] = useState(false)
+  const [done, setDone] = useState(false)
+
+  const handleFile = (e) => {
+    const f = e.target.files[0]
+    if (!f) return
+    const reader = new FileReader()
+    reader.onload = (ev) => {
+      const lines = ev.target.result.split('\n').filter(l => l.trim())
+      if (lines.length < 2) { showToast('❌ File looks empty'); return }
+      const headers = parseCSVLine(lines[0])
+      const col = (name) => headers.findIndex(h => h.replace(/"/g,'').toLowerCase().includes(name.toLowerCase()))
+      const titleIdx = col('title'), authorIdx = col('author'), pagesIdx = col('number of pages')
+      const dateReadIdx = col('date read'), shelfIdx = col('exclusive shelf'), shelvesIdx = col('bookshelves')
+
+      const books = []
+      for (let i = 1; i < lines.length; i++) {
+        const c = parseCSVLine(lines[i])
+        if (c[shelfIdx]?.toLowerCase() !== 'read') continue
+        const title = c[titleIdx]?.trim() || ''
+        if (!title || existingTitles.has(title.toLowerCase())) continue
+        const author = c[authorIdx]?.trim() || 'Unknown'
+        const pages = parseInt(c[pagesIdx]) || 250
+        const dateRaw = c[dateReadIdx]?.trim() || ''
+        const dateRead = dateRaw ? dateRaw.replace(/\//g, '-') : null
+        const shelves = (c[shelvesIdx] || '').toLowerCase()
+        const isNonFiction = ['biography','history','science','self-help','non-fiction'].some(k => shelves.includes(k))
+        const genre = GENRES.find(g => shelves.includes(g.toLowerCase())) || 'Fiction'
+        const words = pages * (isNonFiction ? 200 : 250)
+        books.push({ title, author, pages, words, genre, dateRead })
+      }
+      setPreview(books)
+    }
+    reader.readAsText(f)
+  }
+
+  const importAll = async () => {
+    setImporting(true)
+    const rows = preview.map(b => ({ user_id:profile.id, title:b.title, author:b.author, genre:b.genre, words:b.words, pages:b.pages, date_read:b.dateRead }))
+    for (let i = 0; i < rows.length; i += 50)
+      await supabase.from('user_books').insert(rows.slice(i, i + 50))
+    setImporting(false)
+    setDone(true)
+    showToast(`✅ Imported ${rows.length} books!`)
+    onImported()
+  }
+
+  if (done) return (
+    <div style={{ textAlign:'center', padding:'40px 0' }}>
+      <div style={{ fontSize:48, marginBottom:12 }}>✅</div>
+      <div style={{ fontWeight:700, color:'#c4b5fd', marginBottom:8 }}>Import complete!</div>
+      <div style={{ color:'#666' }}>Your Goodreads books have been added to your library.</div>
+    </div>
+  )
+
+  if (preview) return (
+    <div>
+      <div style={{ display:'flex', justifyContent:'space-between', alignItems:'center', marginBottom:16 }}>
+        <div style={{ color:'#888', fontSize:14 }}>{preview.length} books ready to import{preview.length === 0 ? ' (none new)' : ''}</div>
+        <div style={{ display:'flex', gap:8 }}>
+          <Btn variant='ghost' onClick={() => setPreview(null)}>← Back</Btn>
+          {preview.length > 0 && <Btn onClick={importAll} disabled={importing}>{importing ? 'Importing…' : `Import ${preview.length} Books`}</Btn>}
+        </div>
+      </div>
+      <div style={{ maxHeight:400, overflowY:'auto', display:'flex', flexDirection:'column', gap:8 }}>
+        {preview.slice(0, 100).map((b, i) => (
+          <Card key={i} style={{ display:'flex', gap:12, alignItems:'center', padding:'10px 14px' }}>
+            <div style={{ flex:1, minWidth:0 }}>
+              <div style={{ fontWeight:700, fontSize:14, whiteSpace:'nowrap', overflow:'hidden', textOverflow:'ellipsis' }}>{b.title}</div>
+              <div style={{ color:'#666', fontSize:12 }}>{b.author}</div>
+            </div>
+            <Tag purple>{b.genre}</Tag>
+            {b.dateRead && <span style={{ color:'#555', fontSize:11, flexShrink:0 }}>📅 {b.dateRead}</span>}
+          </Card>
+        ))}
+        {preview.length > 100 && <div style={{ color:'#555', textAlign:'center', fontSize:13 }}>…and {preview.length - 100} more</div>}
+      </div>
+    </div>
+  )
+
+  return (
+    <div>
+      <p style={{ color:'#666', margin:'0 0 20px', fontSize:14 }}>
+        Export from Goodreads: <strong style={{ color:'#888' }}>My Books → Import/Export → Export Library</strong>. Then upload the CSV here. Books you've already logged will be skipped.
+      </p>
+      <label style={{ display:'block', border:'2px dashed rgba(255,255,255,0.12)', borderRadius:14, padding:'48px', textAlign:'center', cursor:'pointer' }}>
+        <div style={{ fontSize:40, marginBottom:12 }}>📂</div>
+        <div style={{ fontWeight:700, marginBottom:4 }}>Upload goodreads_library_export.csv</div>
+        <div style={{ color:'#555', fontSize:13 }}>Click to choose file</div>
+        <input type='file' accept='.csv' onChange={handleFile} style={{ display:'none' }} />
+      </label>
+    </div>
+  )
+}
+
 // ── LogBook ───────────────────────────────────────────────────────────────────
 function LogBook({ profile, onBookAdded, showToast, existingTitles }) {
+  const [mode, setMode] = useState('search')
   const [q, setQ] = useState('')
   const [results, setResults] = useState([])
   const [searchSource, setSearchSource] = useState('idle')
@@ -165,8 +282,20 @@ function LogBook({ profile, onBookAdded, showToast, existingTitles }) {
 
   return (
     <div style={SEC}>
-      <h2 style={{ fontFamily:"'Playfair Display',serif", fontSize:28, margin:'0 0 8px' }}>Log a Book</h2>
-      <p style={{ color:'#666', margin:'0 0 24px' }}>Search by title, author, or genre. Local library loads instantly; anything else is fetched from Google Books.</p>
+      <div style={{ display:'flex', alignItems:'flex-start', justifyContent:'space-between', gap:16, marginBottom:24, flexWrap:'wrap' }}>
+        <div>
+          <h2 style={{ fontFamily:"'Playfair Display',serif", fontSize:28, margin:'0 0 4px' }}>Log a Book</h2>
+          <p style={{ color:'#666', margin:0 }}>{mode === 'search' ? 'Search by title, author, or genre.' : 'Import your read books from Goodreads.'}</p>
+        </div>
+        <div style={{ display:'flex', background:'rgba(255,255,255,0.05)', borderRadius:10, padding:4, flexShrink:0 }}>
+          {[{key:'search',label:'Search'},{key:'import',label:'Import from Goodreads'}].map(m => (
+            <button key={m.key} onClick={() => setMode(m.key)} style={{ padding:'8px 16px', borderRadius:8, border:'none', cursor:'pointer', fontWeight:700, fontSize:12, fontFamily:'inherit', background:mode===m.key?'linear-gradient(135deg,#7c3aed,#4f46e5)':'transparent', color:mode===m.key?'#fff':'#555', transition:'all 0.2s', whiteSpace:'nowrap' }}>{m.label}</button>
+          ))}
+        </div>
+      </div>
+
+      {mode === 'import' && <GoodreadsImport profile={profile} onImported={onBookAdded} showToast={showToast} existingTitles={existingTitles} />}
+      {mode === 'search' && <>
 
       <div style={{ display:'flex', gap:8, marginBottom:24 }}>
         <input style={{ ...IS, flex:1, width:'auto' }} placeholder="e.g. Dune, Agatha Christie, Fantasy…"
@@ -238,6 +367,7 @@ function LogBook({ profile, onBookAdded, showToast, existingTitles }) {
           </Card>
         ))}
       </div>
+      </>}
     </div>
   )
 }
@@ -284,8 +414,8 @@ function BookRow({ book, onRemove, onDateChange }) {
   )
 }
 
-// ── FriendBooksModal ──────────────────────────────────────────────────────────
-function FriendBooksModal({ friend, onClose }) {
+// ── FriendProfileModal ────────────────────────────────────────────────────────
+function FriendProfileModal({ friend, onClose }) {
   const [books, setBooks] = useState([])
   const [loading, setLoading] = useState(true)
 
@@ -298,50 +428,121 @@ function FriendBooksModal({ friend, onClose }) {
       .then(({ data }) => { setBooks(data || []); setLoading(false) })
   }, [friend.id])
 
+  const wordsRead = books.reduce((sum, b) => sum + b.words, 0)
+  const genres = books.reduce((acc, b) => { acc[b.genre] = (acc[b.genre] || 0) + 1; return acc }, {})
+  const level = calcLevel(wordsRead)
+  const dv = calcDiversity(genres)
+  const lvIdx = READING_LEVELS.indexOf(level)
+  const genreEntries = Object.entries(genres).sort((a, b) => b[1] - a[1])
+  const maxG = Math.max(...genreEntries.map(([, v]) => v), 1)
+
   return (
-    <div
-      onClick={onClose}
-      style={{ position:'fixed', inset:0, background:'rgba(0,0,0,0.7)', backdropFilter:'blur(4px)', zIndex:200, display:'flex', alignItems:'center', justifyContent:'center', padding:24 }}
-    >
-      <div
-        onClick={e => e.stopPropagation()}
-        style={{ background:'#0f0f1a', border:'1px solid rgba(255,255,255,0.1)', borderRadius:20, width:'100%', maxWidth:560, maxHeight:'80vh', display:'flex', flexDirection:'column', overflow:'hidden' }}
-      >
-        <div style={{ padding:'24px 24px 16px', borderBottom:'1px solid rgba(255,255,255,0.07)', display:'flex', alignItems:'center', gap:14 }}>
-          <Avi e={friend.avatar || '📚'} size={44} />
+    <div onClick={onClose} style={{ position:'fixed', inset:0, background:'rgba(0,0,0,0.8)', backdropFilter:'blur(4px)', zIndex:200, display:'flex', alignItems:'center', justifyContent:'center', padding:24 }}>
+      <div onClick={e => e.stopPropagation()} style={{ background:'#0f0f1a', border:'1px solid rgba(255,255,255,0.1)', borderRadius:20, width:'100%', maxWidth:820, maxHeight:'90vh', display:'flex', flexDirection:'column', overflow:'hidden' }}>
+
+        {/* Header */}
+        <div style={{ padding:'24px 28px 20px', borderBottom:'1px solid rgba(255,255,255,0.07)', display:'flex', alignItems:'center', gap:14, flexShrink:0 }}>
+          <Avi e={friend.avatar || '📚'} size={52} />
           <div style={{ flex:1 }}>
-            <div style={{ fontWeight:700, fontSize:17 }}>{friend.display_name}'s Library</div>
-            <div style={{ color:'#555', fontSize:12 }}>@{friend.username} · {books.length} {books.length === 1 ? 'book' : 'books'}</div>
+            <div style={{ fontFamily:"'Playfair Display',serif", fontWeight:900, fontSize:22 }}>{friend.display_name}</div>
+            <div style={{ color:'#555', fontSize:13 }}>@{friend.username}{!loading && <> · <span style={{ color:'#a78bfa' }}>{level}</span></>}</div>
           </div>
-          <button onClick={onClose} style={{ background:'rgba(255,255,255,0.06)', border:'none', color:'#888', borderRadius:8, width:32, height:32, cursor:'pointer', fontSize:16, display:'flex', alignItems:'center', justifyContent:'center' }}>✕</button>
+          <button onClick={onClose} style={{ background:'rgba(255,255,255,0.06)', border:'none', color:'#888', borderRadius:8, width:36, height:36, cursor:'pointer', fontSize:18, display:'flex', alignItems:'center', justifyContent:'center', flexShrink:0 }}>✕</button>
         </div>
-        <div style={{ overflowY:'auto', flex:1, padding:'16px 24px' }}>
+
+        <div style={{ overflowY:'auto', flex:1, padding:'24px 28px' }}>
           {loading ? (
-            <div style={{ textAlign:'center', padding:'40px 0', color:'#666' }}>
-              <div style={{ fontSize:36, marginBottom:12 }}>📚</div>
-              <div>Loading books…</div>
-            </div>
-          ) : books.length === 0 ? (
-            <div style={{ textAlign:'center', padding:'40px 0', color:'#666' }}>
-              <div style={{ fontSize:36, marginBottom:12 }}>📭</div>
-              <div>{friend.display_name} hasn't logged any books yet.</div>
+            <div style={{ textAlign:'center', padding:'60px 0', color:'#666' }}>
+              <div style={{ fontSize:48, marginBottom:12 }}>📚</div>
+              <div>Loading {friend.display_name}'s library…</div>
             </div>
           ) : (
-            <div style={{ display:'flex', flexDirection:'column', gap:0 }}>
-              {books.map((book, i) => (
-                <div key={book.id} style={{ display:'flex', gap:14, alignItems:'center', padding:'12px 0', borderBottom: i < books.length - 1 ? '1px solid rgba(255,255,255,0.05)' : 'none' }}>
-                  <div style={{ width:36, height:50, borderRadius:6, background:'linear-gradient(135deg,#2d1b69,#11998e)', flexShrink:0, display:'flex', alignItems:'center', justifyContent:'center', fontSize:18 }}>📖</div>
-                  <div style={{ flex:1, minWidth:0 }}>
-                    <div style={{ fontWeight:700, fontSize:14, whiteSpace:'nowrap', overflow:'hidden', textOverflow:'ellipsis' }}>{book.title}</div>
-                    <div style={{ color:'#666', fontSize:12 }}>{book.author}</div>
+            <>
+              {/* Stats cards */}
+              <div style={{ display:'grid', gridTemplateColumns:'repeat(auto-fill,minmax(160px,1fr))', gap:14, marginBottom:24 }}>
+                {[
+                  { label:'Words Read', value:fmt(wordsRead), sub:'lifetime', accent:'#7c3aed' },
+                  { label:'Books Read', value:books.length, sub:'completed', accent:'#0ea5e9' },
+                  { label:'Genre Diversity', value:dv+'%', sub:Object.keys(genres).length+' genres', accent:'#f59e0b' },
+                  { label:'Reading Level', value:level.split(' ')[0], sub:level.includes(' ')?level.split(' ').slice(1).join(' '):'', accent:'#10b981' },
+                ].map(s => (
+                  <div key={s.label} style={{ background:'rgba(255,255,255,0.04)', border:'1px solid '+(s.accent||'rgba(255,255,255,0.1)'), borderRadius:14, padding:'16px 18px', position:'relative', overflow:'hidden' }}>
+                    <div style={{ position:'absolute', top:0, right:0, width:60, height:60, background:`radial-gradient(circle at top right,${s.accent}22,transparent 70%)` }} />
+                    <div style={{ fontSize:11, textTransform:'uppercase', letterSpacing:2, color:'#888' }}>{s.label}</div>
+                    <div style={{ fontSize:26, fontWeight:800, color:'#fff', fontFamily:"'Playfair Display',serif", lineHeight:1.1 }}>{s.value}</div>
+                    {s.sub && <div style={{ fontSize:12, color:'#666' }}>{s.sub}</div>}
                   </div>
-                  <div style={{ display:'flex', flexDirection:'column', alignItems:'flex-end', gap:4, flexShrink:0 }}>
-                    <Tag purple>{book.genre}</Tag>
-                    <span style={{ color:'#555', fontSize:12 }}>{fmt(book.words)} words</span>
-                  </div>
+                ))}
+              </div>
+
+              {/* Recently read + Genre breakdown */}
+              <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr', gap:20, marginBottom:20 }}>
+                <Card>
+                  <h3 style={{ margin:'0 0 16px', fontFamily:"'Playfair Display',serif", fontSize:16 }}>Recently Read</h3>
+                  {books.length === 0
+                    ? <div style={{ textAlign:'center', padding:'20px 0', color:'#555' }}>No books logged yet.</div>
+                    : books.slice(0, 6).map(book => (
+                      <div key={book.id} style={{ display:'flex', gap:10, alignItems:'center', padding:'8px 0', borderBottom:'1px solid rgba(255,255,255,0.04)' }}>
+                        <div style={{ width:28, height:40, borderRadius:4, background:'linear-gradient(135deg,#2d1b69,#11998e)', flexShrink:0, display:'flex', alignItems:'center', justifyContent:'center', fontSize:14 }}>📖</div>
+                        <div style={{ flex:1, minWidth:0 }}>
+                          <div style={{ fontWeight:700, fontSize:13, whiteSpace:'nowrap', overflow:'hidden', textOverflow:'ellipsis' }}>{book.title}</div>
+                          <div style={{ color:'#666', fontSize:11 }}>{book.author}</div>
+                          {book.date_read && <div style={{ color:'#444', fontSize:10 }}>📅 {new Date(book.date_read).toLocaleDateString()}</div>}
+                        </div>
+                        <Tag purple>{book.genre}</Tag>
+                      </div>
+                    ))
+                  }
+                </Card>
+                <Card>
+                  <h3 style={{ margin:'0 0 16px', fontFamily:"'Playfair Display',serif", fontSize:16 }}>Genre Breakdown</h3>
+                  {genreEntries.length === 0
+                    ? <div style={{ textAlign:'center', padding:'20px 0', color:'#555' }}>No genre data yet.</div>
+                    : genreEntries.map(([g, c]) => (
+                      <div key={g} style={{ marginBottom:8 }}>
+                        <div style={{ display:'flex', justifyContent:'space-between', fontSize:12, marginBottom:3 }}><span>{g}</span><span style={{ color:'#666' }}>{c}</span></div>
+                        <div style={{ height:5, background:'rgba(255,255,255,0.06)', borderRadius:2, overflow:'hidden' }}>
+                          <div style={{ height:'100%', borderRadius:2, background:'linear-gradient(90deg,#7c3aed,#4f46e5)', width:(c/maxG*100)+'%' }} />
+                        </div>
+                      </div>
+                    ))
+                  }
+                </Card>
+              </div>
+
+              {/* Reading level */}
+              <Card style={{ marginBottom:20 }}>
+                <h3 style={{ margin:'0 0 16px', fontFamily:"'Playfair Display',serif", fontSize:16 }}>Reading Level</h3>
+                <div style={{ display:'flex', gap:8, flexWrap:'wrap' }}>
+                  {READING_LEVELS.map((lvl, i) => (
+                    <div key={lvl} style={{ display:'flex', alignItems:'center', gap:6, padding:'6px 12px', borderRadius:8, background:i===lvIdx?'rgba(124,58,237,0.2)':i<lvIdx?'rgba(255,255,255,0.04)':'transparent', border:'1px solid '+(i===lvIdx?'rgba(124,58,237,0.5)':'rgba(255,255,255,0.04)') }}>
+                      <div style={{ width:6, height:6, borderRadius:'50%', background:i===lvIdx?'#c4b5fd':i<lvIdx?'#4f46e5':'#333' }} />
+                      <span style={{ fontSize:12, color:i===lvIdx?'#c4b5fd':i<lvIdx?'#666':'#333', fontWeight:i===lvIdx?700:400 }}>{lvl}</span>
+                    </div>
+                  ))}
                 </div>
-              ))}
-            </div>
+              </Card>
+
+              {/* Achievements */}
+              <Card>
+                <h3 style={{ margin:'0 0 16px', fontFamily:"'Playfair Display',serif", fontSize:16 }}>Achievements</h3>
+                <div style={{ display:'grid', gridTemplateColumns:'repeat(auto-fill,minmax(130px,1fr))', gap:10 }}>
+                  {[
+                    { icon:'📖', label:'First Book', earned:books.length>=1 },
+                    { icon:'📚', label:'Bookworm', earned:books.length>=5 },
+                    { icon:'🏆', label:'Century Club', earned:books.length>=10 },
+                    { icon:'🌍', label:'Genre Explorer', earned:Object.keys(genres).length>=5 },
+                    { icon:'🎭', label:'Genre Master', earned:Object.keys(genres).length>=10 },
+                    { icon:'💎', label:'Million Words', earned:wordsRead>=1e6 },
+                  ].map(a => (
+                    <div key={a.label} style={{ background:a.earned?'rgba(124,58,237,0.15)':'rgba(255,255,255,0.02)', border:'1px solid '+(a.earned?'rgba(124,58,237,0.4)':'rgba(255,255,255,0.05)'), borderRadius:10, padding:'12px 10px', textAlign:'center', opacity:a.earned?1:0.4 }}>
+                      <div style={{ fontSize:24, marginBottom:6 }}>{a.icon}</div>
+                      <div style={{ fontSize:11, fontWeight:700, color:a.earned?'#c4b5fd':'#555' }}>{a.label}</div>
+                    </div>
+                  ))}
+                </div>
+              </Card>
+            </>
           )}
         </div>
       </div>
@@ -437,7 +638,131 @@ function Friends({ profile, showToast }) {
         ))}
       </div>
 
-      {viewingBooks && <FriendBooksModal friend={viewingBooks} onClose={() => setViewingBooks(null)} />}
+      {viewingBooks && <FriendProfileModal friend={viewingBooks} onClose={() => setViewingBooks(null)} />}
+    </div>
+  )
+}
+
+// ── Goals ─────────────────────────────────────────────────────────────────────
+function Goals({ profile, books, onGoalUpdate }) {
+  const [editing, setEditing] = useState(false)
+  const [goalInput, setGoalInput] = useState(profile.books_goal || '')
+  const [saving, setSaving] = useState(false)
+
+  const currentYear = new Date().getFullYear()
+  const goal = profile.books_goal || 0
+
+  const byYear = {}
+  for (const book of books) {
+    if (!book.date_read) continue
+    const y = new Date(book.date_read).getFullYear()
+    byYear[y] = (byYear[y] || 0) + 1
+  }
+  const thisYearCount = byYear[currentYear] || 0
+  const pct = goal > 0 ? Math.min(thisYearCount / goal, 1) : 0
+  const pastYears = Object.entries(byYear).filter(([y]) => parseInt(y) < currentYear).sort((a, b) => b[0] - a[0])
+
+  const saveGoal = async () => {
+    setSaving(true)
+    await supabase.from('profiles').update({ books_goal: parseInt(goalInput) || null }).eq('id', profile.id)
+    await onGoalUpdate()
+    setSaving(false)
+    setEditing(false)
+  }
+
+  // SVG donut chart
+  const r = 70, sz = 180, cx = 90, cy = 90
+  const circ = 2 * Math.PI * r
+  const dash = pct * circ
+
+  return (
+    <div style={SEC}>
+      <h2 style={{ fontFamily:"'Playfair Display',serif", fontSize:28, margin:'0 0 8px' }}>Reading Goals</h2>
+      <p style={{ color:'#666', margin:'0 0 32px' }}>Set a yearly target and track your progress. Books need a date read to count.</p>
+
+      {/* Goal setter */}
+      <Card style={{ marginBottom:24 }}>
+        <div style={{ fontSize:11, textTransform:'uppercase', letterSpacing:2, color:'#555', marginBottom:8 }}>{currentYear} Goal</div>
+        {editing ? (
+          <div style={{ display:'flex', gap:8, alignItems:'center' }}>
+            <input type='number' min={1} max={999} style={{ ...IS, width:100 }}
+              value={goalInput} onChange={e => setGoalInput(e.target.value)}
+              onKeyDown={e => e.key === 'Enter' && saveGoal()} autoFocus />
+            <span style={{ color:'#666', fontSize:14 }}>books</span>
+            <Btn onClick={saveGoal} disabled={saving}>{saving ? 'Saving…' : 'Save'}</Btn>
+            <Btn variant='ghost' onClick={() => { setEditing(false); setGoalInput(profile.books_goal || '') }}>Cancel</Btn>
+          </div>
+        ) : (
+          <div style={{ display:'flex', alignItems:'center', gap:14 }}>
+            <span style={{ fontFamily:"'Playfair Display',serif", fontSize:34, fontWeight:800 }}>
+              {goal ? goal + ' books' : 'No goal set'}
+            </span>
+            <Btn variant='outline' onClick={() => setEditing(true)} style={{ fontSize:12, padding:'6px 14px' }}>
+              {goal ? 'Edit' : 'Set Goal'}
+            </Btn>
+          </div>
+        )}
+      </Card>
+
+      {/* Donut chart + progress */}
+      {goal > 0 && (
+        <Card style={{ marginBottom:24, display:'flex', gap:40, alignItems:'center', flexWrap:'wrap' }}>
+          <svg width={sz} height={sz} style={{ flexShrink:0 }}>
+            <defs>
+              <linearGradient id="goalGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+                <stop offset="0%" stopColor="#7c3aed" />
+                <stop offset="100%" stopColor="#c4b5fd" />
+              </linearGradient>
+            </defs>
+            <circle cx={cx} cy={cy} r={r} fill="none" stroke="rgba(255,255,255,0.06)" strokeWidth={20} />
+            {dash > 0 && (
+              <circle cx={cx} cy={cy} r={r} fill="none" stroke="url(#goalGrad)" strokeWidth={20}
+                strokeDasharray={`${dash} ${circ - dash}`} strokeLinecap="round"
+                transform={`rotate(-90 ${cx} ${cy})`} style={{ transition:'stroke-dasharray 0.8s' }} />
+            )}
+            <text x={cx} y={cy - 8} textAnchor="middle" fill="#fff" fontSize={30} fontWeight={800} fontFamily="'Playfair Display',serif">{thisYearCount}</text>
+            <text x={cx} y={cy + 16} textAnchor="middle" fill="#666" fontSize={13} fontFamily="sans-serif">of {goal}</text>
+          </svg>
+          <div>
+            <div style={{ fontSize:11, textTransform:'uppercase', letterSpacing:2, color:'#555', marginBottom:8 }}>{currentYear} Progress</div>
+            <div style={{ fontFamily:"'Playfair Display',serif", fontSize:40, fontWeight:800, marginBottom:4 }}>{Math.round(pct * 100)}%</div>
+            <div style={{ color:'#888', marginBottom:12 }}>{thisYearCount} of {goal} books read this year</div>
+            {thisYearCount >= goal
+              ? <div style={{ color:'#10b981', fontWeight:700, fontSize:15 }}>🎉 Goal reached!</div>
+              : <div style={{ color:'#a78bfa', fontSize:14 }}>{goal - thisYearCount} more to go</div>
+            }
+          </div>
+        </Card>
+      )}
+
+      {/* Past years */}
+      {pastYears.length > 0 && (
+        <Card>
+          <h3 style={{ margin:'0 0 20px', fontFamily:"'Playfair Display',serif", fontSize:18 }}>Past Years</h3>
+          {pastYears.map(([year, count]) => (
+            <div key={year} style={{ display:'flex', alignItems:'center', gap:14, padding:'12px 0', borderBottom:'1px solid rgba(255,255,255,0.05)' }}>
+              <span style={{ color:'#555', fontWeight:700, fontSize:14, width:44, flexShrink:0 }}>{year}</span>
+              <div style={{ flex:1, height:8, background:'rgba(255,255,255,0.06)', borderRadius:4, overflow:'hidden' }}>
+                <div style={{ height:'100%', borderRadius:4, background:'linear-gradient(90deg,#7c3aed,#4f46e5)', width:goal ? Math.min(count / goal * 100, 100) + '%' : '30%', transition:'width 0.8s' }} />
+              </div>
+              <span style={{ color:'#c4b5fd', fontWeight:700, fontSize:14, width:64, textAlign:'right', flexShrink:0 }}>{count} {count === 1 ? 'book' : 'books'}</span>
+              {goal > 0 && (
+                <span style={{ color:count >= goal ? '#10b981' : '#555', fontSize:12, width:36, textAlign:'right', flexShrink:0 }}>
+                  {count >= goal ? '✓' : Math.round(count / goal * 100) + '%'}
+                </span>
+              )}
+            </div>
+          ))}
+        </Card>
+      )}
+
+      {!goal && pastYears.length === 0 && (
+        <Card style={{ textAlign:'center', padding:'48px 40px' }}>
+          <div style={{ fontSize:52, marginBottom:16 }}>🎯</div>
+          <h3 style={{ fontFamily:"'Playfair Display',serif", margin:'0 0 8px' }}>Set your first goal</h3>
+          <p style={{ color:'#666', marginBottom:0 }}>Track how many books you want to read each year. Use the 📅 date on each book to count toward your yearly total.</p>
+        </Card>
+      )}
     </div>
   )
 }
@@ -539,6 +864,7 @@ export default function Dashboard({ session }) {
 
   const NAV = [
     { key:'dashboard', label:'Dashboard' },
+    { key:'goals', label:'Goals' },
     { key:'log', label:'Log Book' },
     { key:'leaderboard', label:'Leaderboard' },
     { key:'friends', label:'Friends' },
@@ -754,6 +1080,7 @@ export default function Dashboard({ session }) {
 
         <div style={{ flex:1 }}>
           {view === 'dashboard' && DashboardView}
+          {view === 'goals' && <Goals profile={profile} books={books} onGoalUpdate={loadProfile} />}
           {view === 'log' && <LogBook profile={{ id: session.user.id }} onBookAdded={loadAll} showToast={showToast} existingTitles={new Set(books.map(b => b.title.toLowerCase()))} />}
           {view === 'leaderboard' && LeaderboardView}
           {view === 'friends' && <Friends profile={{ id: session.user.id }} showToast={showToast} />}
