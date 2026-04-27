@@ -1,7 +1,11 @@
 import { useEffect, useState } from 'react'
 import { supabase } from './lib/supabase'
+import { applyTheme, getSavedTheme } from './lib/themes'
 import Login from './pages/Login'
 import Dashboard from './pages/Dashboard'
+
+// Apply saved theme before first paint
+applyTheme(getSavedTheme())
 
 export default function App() {
   const [session, setSession] = useState(undefined)
